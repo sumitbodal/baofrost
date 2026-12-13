@@ -1,0 +1,11 @@
+# Visual Studio / Rust build artifacts
+target/
+**/target/
+dist/*.uf2
+dist/*.img
+dist/*.exe
+_ref_dabao_tester/
+host/baofrost_host_state.json
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,94 @@
+name: Build BaoFROST Dabao Firmware (Cloud)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    name: Test baofrost-proto & baofrost-host (RFC 9591 FROST)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run host FROST unit tests
+        run: cargo test --manifest-path baofrost-host/Cargo.toml -- --nocapture
+
+  build-dabao-uf2:
+    name: Build Dabao Xous UF2 Images (loader, xous, apps)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout BaoFROST
+        uses: actions/checkout@v4
+        with:
+          path: baofrost
+
+      - name: Checkout upstream betrusted-io/xous-core
+        uses: actions/checkout@v4
+        with:
+          repository: betrusted-io/xous-core
+          ref: main
+          fetch-depth: 0
+          path: xous-core
+
+      - name: Fetch xous-core tags
+        working-directory: xous-core
+        run: git fetch --tags
+
+      - name: Install Linux deps & Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev
+          rustup update stable
+
+      - name: Apply BaoFROST crates to xous-core tree
+        run: python3 baofrost/scripts/apply_to_xous.py --baofrost baofrost --xous xous-core
+
+      - name: Install RISC-V Xous toolkit
+        working-directory: xous-core
+        run: cargo xtask install-toolkit --force --no-verify
+
+      - name: Build Dabao firmware (loader.uf2, xous.uf2, apps.uf2)
+        working-directory: xous-core
+        run: |
+          cargo xtask dabao baofrost --no-verify
+          mkdir -p ../dist
+          cp target/riscv32imac-unknown-xous-elf/release/loader.uf2 ../dist/
+          cp target/riscv32imac-unknown-xous-elf/release/xous.uf2 ../dist/
+          cp target/riscv32imac-unknown-xous-elf/release/apps.uf2 ../dist/
+          cp target/riscv32imac-unknown-xous-elf/release/apps.img ../dist/ || true
+          ls -lh ../dist/
+
+      - name: Verify Dabao app image fits within RRAM limit (<= 0xDB000 bytes)
+        run: |
+          if [ -f dist/apps.img ]; then
+            SIZE=$(stat -c%s dist/apps.img)
+            echo "apps.img size: $SIZE bytes (limit: 897024)"
+            test "$SIZE" -le 897024
+          fi
+
+      - name: Upload Dabao UF2 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: baofrost-dabao-uf2
+          path: dist/*.uf2
+          retention-days: 30
+
+  build-windows-host:
+    name: Build Windows baofrost-host.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build baofrost-host.exe
+        run: |
+          cargo build --release --manifest-path baofrost-host/Cargo.toml
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item baofrost-host/target/release/baofrost-host.exe dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baofrost-host-windows
+          path: dist/baofrost-host.exe
+          retention-days: 30

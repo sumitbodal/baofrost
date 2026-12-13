@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BaoFROST — Open-Silicon Threshold MPC Co-Signer</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131a26;
+    --border: #243044;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --good: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+    background: var(--bg); color: var(--text); padding: 24px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 16px; align-items: center;
+    justify-content: space-between; margin-bottom: 20px;
+    border-bottom: 1px solid var(--border); padding-bottom: 16px;
+  }
+  h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  select, input, textarea {
+    background: #0b1019; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; font-family: inherit;
+  }
+  input[type="text"] { width: 100%; }
+  button {
+    background: #1d4ed8; color: white; border: none; border-radius: 8px;
+    padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 0.88rem;
+  }
+  button:hover { filter: brightness(1.12); }
+  button.secondary { background: #1e293b; border: 1px solid var(--border); }
+  button.danger { background: #991b1b; }
+  button.good { background: #15803d; }
+  .kv { display: grid; grid-template-columns: 155px 1fr; gap: 6px 10px; font-size: 0.85rem; }
+  .k { color: var(--muted); }
+  .v { font-family: var(--mono); word-break: break-all; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 0.78rem; font-weight: 700; font-family: var(--mono);
+  }
+  .ok { background: rgba(34,197,94,0.16); color: var(--good); }
+  .err { background: rgba(239,68,68,0.16); color: var(--bad); }
+  .idle { background: rgba(245,158,11,0.16); color: var(--warn); }
+  pre {
+    background: #070a10; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-family: var(--mono); font-size: 0.8rem;
+    max-height: 290px; overflow: auto; margin: 10px 0 0; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>BaoFROST — Hardware-Rooted 2-of-3 Threshold MPC</h1>
+      <div class="sub">Baochip-1x Dabao • Xous Sv39 MMU Isolation • Hardware TRNG • BIO Touch (PB1) • ReRAM OneWayCounter</div>
+    </div>
+    <div class="row">
+      <select id="portSelect"></select>
+      <button onclick="refreshPorts()" class="secondary">Scan Ports</button>
+      <button onclick="connectBoard()">Connect Dabao</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. Enclave & Silicon State</h2>
+      <div class="kv" id="statusGrid">
+        <div class="k">Connection</div><div class="v"><span class="badge idle" id="connBadge">DISCONNECTED</span></div>
+        <div class="k">Key Share</div><div class="v" id="stProvisioned">—</div>
+        <div class="k">ReRAM OWC Epoch</div><div class="v" id="stEpoch">—</div>
+        <div class="k">ReRAM Ring Seq</div><div class="v" id="stSeq">—</div>
+        <div class="k">Enclave Key Page</div><div class="v" id="stVaddr">—</div>
+        <div class="k">Group PubKey</div><div class="v" id="stVk">—</div>
+        <div class="k">TRNG Sample</div><div class="v" id="stTrng">—</div>
+      </div>
+      <div class="row" style="margin-top:12px;">
+        <button onclick="refreshStatus()" class="secondary">Refresh Status</button>
+        <button onclick="touchTest()" class="secondary">Calibrate & Test BIO PB1</button>
+        <button onclick="wipeShare()" class="danger">Wipe Key Share</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. Key Generation (No Single Key Ever Exists)</h2>
+      <p class="sub">Run RFC 9591 Distributed Key Generation between Dabao (#1, ReRAM + TRNG) and Host (#2, #3).</p>
+      <div class="row">
+        <button onclick="runDkg()" class="good">Run 2-of-3 DKG</button>
+        <button onclick="runDealer()" class="secondary">Quick Dealer Provision</button>
+      </div>
+      <pre id="dkgLog">Waiting for DKG...</pre>
+    </div>
+
+    <div class="card">
+      <h2>3. Threshold Signing & BIO Touch Gate</h2>
+      <div class="row">
+        <input id="signMsg" type="text" value="Transfer 1.25 ETH to 0xBaoFROST_Vault" />
+      </div>
+      <div class="row">
+        <label style="font-size:0.85rem;color:var(--muted)">
+          Co-Signer:
+          <select id="cosigner">
+            <option value="2">Host Co-Signer #2</option>
+            <option value="3">Backup Co-Signer #3</option>
+          </select>
+        </label>
+        <label style="font-size:0.85rem;color:var(--muted)">
+          <input type="checkbox" id="reqTouch" checked /> Require finger tap on Dabao PB1
+        </label>
+      </div>
+      <div class="row">
+        <button onclick="runSign()" class="good">Sign & Aggregate (2-of-3)</button>
+      </div>
+      <pre id="signLog">Ready to sign...</pre>
+    </div>
+
+    <div class="card">
+      <h2>4. Live Security & Attack Proofs</h2>
+      <p class="sub">Demonstrate hardware defenses directly against the live board:</p>
+      <div class="row">
+        <button onclick="attackSingleShare()" class="danger">1. Host-Only Forge</button>
+        <button onclick="attackReplay()" class="danger">2. Nonce Replay / Rollback</button>
+        <button onclick="attackMmu()" class="danger">3. Sv39 MMU Key Read</button>
+      </div>
+      <pre id="attackLog">Select an attack test...</pre>
+    </div>
+  </div>
+</div>
+
+<script>
+async function api(path, body = null) {
+  const opts = body === null
+    ? { method: 'GET' }
+    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  const r = await fetch(path, opts);
+  return await r.json();
+}
+
+function updateStatus(resp) {
+  const s = resp && resp.result ? resp.result : resp;
+  if (!s) return;
+  document.getElementById('stProvisioned').textContent = s.provisioned
+    ? `PROVISIONED (ID #${s.participant_id}, ${s.min_signers}-of-${s.max_signers})`
+    : 'UNPROVISIONED';
+  document.getElementById('stEpoch').textContent = s.reram_epoch ?? '—';
+  document.getElementById('stSeq').textContent = s.reram_slot_seq ?? '—';
+  document.getElementById('stVaddr').textContent = s.enclave_key_page_vaddr !== undefined
+    ? '0x' + s.enclave_key_page_vaddr.toString(16).padStart(8, '0')
+    : '—';
+  document.getElementById('stVk').textContent = s.group_verifying_key_hex || '—';
+  document.getElementById('stTrng').textContent = s.trng_sample_hex || '—';
+}
+
+async function refreshPorts() {
+  const data = await api('/api/ports');
+  const sel = document.getElementById('portSelect');
+  sel.innerHTML = '';
+  for (const p of data.ports || []) {
+    const opt = document.createElement('option');
+    opt.value = p.device;
+    opt.textContent = `${p.device} ${p.is_dabao_app ? '(Dabao App)' : ''} ${p.description}`;
+    sel.appendChild(opt);
+  }
+}
+
+async function connectBoard() {
+  const port = document.getElementById('portSelect').value || null;
+  const res = await api('/api/connect', { port });
+  const badge = document.getElementById('connBadge');
+  if (res.ok) {
+    badge.className = 'badge ok';
+    badge.textContent = `CONNECTED (${res.port})`;
+    updateStatus(res.status);
+  } else {
+    badge.className = 'badge err';
+    badge.textContent = 'ERROR: ' + res.error;
+  }
+}
+
+async function refreshStatus() {
+  const res = await api('/api/status', {});
+  if (res.ok) updateStatus(res);
+}
+
+async function touchTest() {
+  document.getElementById('signLog').textContent = 'Calibrating BIO PB1... Tap PB1 pin on Dabao header within 10s!';
+  const res = await api('/api/touch-test', { wait_tap: true, timeout_ms: 10000 });
+  document.getElementById('signLog').textContent = JSON.stringify(res, null, 2);
+}
+
+async function runDkg() {
+  document.getElementById('dkgLog').textContent = 'Running 3-round RFC 9591 DKG across Dabao + Host...';
+  const res = await api('/api/dkg', { min_signers: 2, max_signers: 3 });
+  document.getElementById('dkgLog').textContent = JSON.stringify(res, null, 2);
+  await refreshStatus();
+}
+
+async function runDealer() {
+  const res = await api('/api/dealer-provision', { min_signers: 2, max_signers: 3 });
+  document.getElementById('dkgLog').textContent = JSON.stringify(res, null, 2);
+  await refreshStatus();
+}
+
+async function runSign() {
+  const reqTouch = document.getElementById('reqTouch').checked;
+  document.getElementById('signLog').textContent = reqTouch
+    ? 'Round 1 committed in ReRAM! Touch PB1 pin on Dabao to approve Round 2...'
+    : 'Signing...';
+  const res = await api('/api/sign', {
+    message: document.getElementById('signMsg').value,
+    cosigner_id: parseInt(document.getElementById('cosigner').value, 10),
+    require_touch: reqTouch,
+  });
+  document.getElementById('signLog').textContent = JSON.stringify(res, null, 2);
+  await refreshStatus();
+}
+
+async function attackSingleShare() {
+  const res = await api('/api/attack/single-share', {});
+  document.getElementById('attackLog').textContent = JSON.stringify(res, null, 2);
+}
+
+async function attackReplay() {
+  const res = await api('/api/attack/replay', {});
+  document.getElementById('attackLog').textContent = JSON.stringify(res, null, 2);
+}
+
+async function attackMmu() {
+  const res = await api('/api/attack/mmu', {});
+  document.getElementById('attackLog').textContent = JSON.stringify(res, null, 2);
+}
+
+async function wipeShare() {
+  const res = await api('/api/wipe', {});
+  document.getElementById('dkgLog').textContent = JSON.stringify(res, null, 2);
+  await refreshStatus();
+}
+
+refreshPorts();
+</script>
+</body>
+</html>

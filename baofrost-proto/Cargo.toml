@@ -1,0 +1,9 @@
+[package]
+name = "baofrost-proto"
+version = "0.1.0"
+edition = "2021"
+description = "Shared JSON-RPC protocol types for BaoFROST Dabao firmware and host coordinator"
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }

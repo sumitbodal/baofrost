@@ -1,0 +1,13 @@
+[package]
+name = "baofrost-host"
+version = "0.1.0"
+edition = "2021"
+description = "RFC 9591 FROST host co-signer, aggregator, and verifier for BaoFROST"
+
+[dependencies]
+baofrost-proto = { path = "../baofrost-proto" }
+frost-secp256k1 = { version = "2.2.0", features = ["serialization", "cheater-detection"] }
+rand = "0.8.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.8"
