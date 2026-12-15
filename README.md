@@ -1,59 +1,74 @@
-# BaoFROST — Open-Silicon 2-of-3 Threshold MPC Co-Signer
+# BaoFROST
 
-**BaoFROST** turns a bare **Baochip-1x / Dabao** board into a hardware-rooted **RFC 9591 FROST Threshold Co-Signer (`secp256k1` Schnorr)** running natively in **Rust on Xous OS** — requiring zero external displays, buttons, or extra components.
+2-of-3 **RFC 9591 FROST (`secp256k1`, SHA-256)** threshold co-signer running in Rust on **Xous OS** for the **Baochip-1x / Dabao** board.
 
-## Why BaoFROST Stands Out
-- **No Single Point of Key Existence:** Runs true 3-round **Distributed Key Generation (DKG)** between Dabao (`Participant #1`) and Host Co-Signers (`#2, #3`). The full private key never exists in RAM or on disk anywhere.
-- **Sv39 MMU Process Isolation (3+ Separate Address Spaces):**
-  - `baofrost` (`apps-dabao`): Untrusted USB CDC JSON-RPC bridge.
-  - `baofrost-enclave` (`bao_rram_pkgs`): Isolated FROST key enclave in its own virtual memory space.
-  - `keystore` (`PID 3`): Encrypts shares with device-bound **AES-256-KWP** and manages ReRAM + hardware counters.
-  - `baofrost-sandbox` (`bao_rram_pkgs`): Live MMU attack demo process that gets killed by the kernel on read attempt while the enclave stays healthy.
-- **Hardware TRNG + Non-Volatile ReRAM Anti-Rollback:** Every Round-1 commitment draws hardware TRNG entropy and advances a monotonic **ReRAM OneWayCounter (slot `128`)**. Replaying an old commitment or pulling power mid-round is blocked by silicon state.
-- **BIO Coprocessor Capacitive Touch Gate (`PB1`):** Uses a 700 MHz PicoRV32 BIO core (`bio_lib::captouch`) to turn bare header pin **`PB1`** into a physical finger-tap authorization gate for Round-2 signing.
+The base Dabao board has no display, no user LEDs, and no user buttons outside `PROG`/`RESET`. BaoFROST uses the bare board over USB-C and turns header pin **`PB1`** into a capacitive touch approval gate via the BIO coprocessor.
 
----
+## Architecture
 
-## Quick Start (Zero Heavy Local Builds — Cloud Build)
+```
+Host (baofrost-host.exe + web_ui.py)
+  |
+  | USB CDC Serial (1,000,000 baud)
+  | Encrypted with ephemeral secp256k1 ECDH + ChaCha20-Poly1305 (monotonic seq)
+  v
+[baofrost]  (apps-dabao detached app, own Sv39 MMU space)
+  |  Blind ciphertext relay; never parses or decrypts RPC payloads
+  |  Xous IPC (8 KiB MemoryRange lend)
+  v
+[baofrost-enclave]  (system service in xous.uf2, own Sv39 MMU space)
+  |  - Terminates ECDH + ChaCha20-Poly1305 session
+  |  - Runs FROST DKG (rounds 1-3) & signing (rounds 1-2)
+  |  - Draws nonces from hardware TRNG (bao1x-hal-service)
+  |  - Gates Round 2 on BIO capacitive touch at PB1 (bio-lib)
+  |  - Enforces anti-rollback via ReRAM OneWayCounter (slot 128)
+  |  - Wraps shares via keystore AES-256-KWP into ReRAM slots 384..480
+  v
+[keystore] (PID 3, Coreuser Fw0)     [baofrost-sandbox] (MMU fault demo process)
+```
 
-### 1. Build Dabao UF2 Firmware in the Cloud (GitHub Actions)
-Push this repository to GitHub (public repo required for hackathon submission). The included workflow [`.github/workflows/build-dabao.yml`](.github/workflows/build-dabao.yml) runs on `ubuntu-latest` in the cloud:
-1. Checks out `betrusted-io/xous-core`
-2. Injects `baofrost`, `baofrost-enclave`, `baofrost-sandbox`, and `baofrost-proto` via `scripts/apply_to_xous.py`
-3. Builds `loader.uf2`, `xous.uf2`, `apps.uf2`, and Windows `baofrost-host.exe`
-4. Uploads them as downloadable workflow artifacts (`baofrost-dabao-uf2` and `baofrost-host-windows`)
+## Silicon & OS Features Used
 
-> **Alternative Cloud Build (Google Cloud Shell / Cloud VM):**
-> Run `bash scripts/build_cloud.sh` on any Linux cloud VM (`e2-standard-4` or Google Cloud Shell) to produce `dist/{loader,xous,apps}.uf2`.
+| Feature | Role in BaoFROST |
+|---|---|
+| **Sv39 MMU** | Isolates `baofrost` (USB relay), `baofrost-enclave`, `keystore`, and `baofrost-sandbox`. Triggering the sandbox read against the enclave's key page traps and kills only the sandbox. |
+| **BIO Coprocessor** | `bio_lib::captouch` on `PB1` (`BIO1`) requires a physical finger tap before Round-2 signature shares leave the enclave. |
+| **Hardware TRNG** | Seeds ephemeral ECDH keys, DKG secret polynomials, and Round-1 signing nonces. |
+| **ReRAM + AES-256-KWP** | `KeyPackage` + `PublicKeyPackage` are wrapped by `keystore` and stored in a 4-record CRC32 ring across third-party ReRAM slots `384..480`. |
+| **OneWayCounter** | Hardware monotonic counter (`slot 128`, `APP_OWC_BEGIN`) advances on Round 1 and burns on Round 2, blocking stale commitments or power-pull replay. |
 
-Download the 3 `.uf2` files (`loader.uf2`, `xous.uf2`, `apps.uf2`) into `dist/`.
+## Threat Model & Limits
 
-### 2. Flash Your Physical Dabao Board (Windows)
-1. Hold **PROG** (button closest to USB-C), tap **RESET**, release **PROG**.
-2. Confirm the `BAOCHIP` USB drive appears, then run:
+* **Ephemeral USB transport:** The `secp256k1` ECDH + `ChaCha20-Poly1305` tunnel stops passive USB sniffing, replay, and a compromised USB relay (`baofrost`). Because the board does not carry a pre-shared host root key, the initial handshake is unauthenticated (TOFU).
+* **Developer-mode keys:** On an unlocked dev Dabao (`boot1` dev key), `keystore` derives its root key in developer mode. Production custody requires `boot1` lockdown.
+* **OWC wear ceiling:** Hardware One-Way Counters in ReRAM are rated for ~100k increments; the enclave enforces a `90,000` cap on `slot 128`.
+
+## Build
+
+Firmware is compiled in GitHub Actions ([`.github/workflows/build-dabao.yml`](.github/workflows/build-dabao.yml)) so you don't need to build `xous-core` locally:
+
+1. [`scripts/apply_to_xous.py`](scripts/apply_to_xous.py) injects `baofrost`, `baofrost-proto`, `baofrost-enclave`, and `baofrost-sandbox` into `betrusted-io/xous-core` (`dev` branch).
+2. `cargo xtask dabao baofrost --no-verify` builds `loader.uf2`, `xous.uf2`, and `apps.uf2` (checking `apps.img <= 0xDB000`).
+3. Download the `baofrost-dabao-uf2` artifact into `dist/`.
+
+To build the host co-signer locally (optional; already built in CI as `baofrost-host-windows`):
+
+```powershell
+cargo test --manifest-path baofrost-host/Cargo.toml
+cargo build --release --manifest-path baofrost-host/Cargo.toml
+```
+
+## Flash & Run (Windows)
+
+1. Hold **`PROG`** (closest to USB-C), tap **`RESET`**, release **`PROG`** so the `BAOCHIP` drive mounts.
+2. Flash all three matched UF2 images:
    ```powershell
    python host/baoflash.py
    ```
-3. Press **PROG** (or **RESET**) to boot BaoFROST.
-
-### 3. Launch the Live Demo Dashboard
-Install `pyserial` once:
-```powershell
-pip install pyserial
-```
-Build or place `baofrost-host.exe` in `dist/` (already fast locally or downloaded from CI), then start the dashboard:
-```powershell
-python host/web_ui.py
-```
-Open **http://127.0.0.1:8765** in your browser.
-
----
-
-## 2-Minute Demo Video Walkthrough
-1. **Connect & Inspect Silicon State:** Click **Connect Dabao** -> shows enclave PID, isolated key page address (`0x...`), ReRAM `OneWayCounter` epoch, and live TRNG sample.
-2. **Run 2-of-3 DKG:** Click **Run 2-of-3 DKG** -> executes RFC 9591 DKG Rounds 1–3, wraps Dabao's share via `keystore` AES-256-KWP into ReRAM slots `384..480`, and prints the shared `Group PubKey`.
-3. **Threshold Sign with BIO Finger Tap:** Click **Sign & Aggregate (2-of-3)** -> Dabao commits Round 1 and waits; **touch pin `PB1` on the Dabao header with your finger** to authorize Round 2; host aggregates & verifies the final `secp256k1` Schnorr signature!
-4. **Live Attack Demos:**
-   - **Host-Only Forge** -> fails cryptographically (1-of-2 share cannot aggregate).
-   - **Nonce Replay / Rollback** -> blocked by Dabao's hardware ReRAM `OneWayCounter`.
-   - **Sv39 MMU Key Read** -> triggers `baofrost-sandbox` to dereference the enclave's key page; Xous kills only the sandbox while `baofrost-enclave` keeps signing!
+3. Press **`PROG`** once to exit the bootloader and boot Xous.
+4. Start the local coordinator & UI:
+   ```powershell
+   pip install pyserial
+   python host/web_ui.py
+   ```
+5. Open `http://127.0.0.1:8765`, connect to the Dabao COM port, run **2-of-3 DKG**, sign a message (tap **`PB1`** when prompted), and run the 3 attack checks (single-share forge, consumed-epoch replay, and Sv39 MMU key-page read).
