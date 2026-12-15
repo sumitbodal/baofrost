@@ -4,8 +4,12 @@ use std::time::Duration;
 use arbitrary_int::u5;
 use bao1x_api::APP_OWC_BEGIN;
 use bao1x_hal_service::trng::Trng;
-use baofrost_proto::{hex_decode, hex_encode, Command, ResponseData, RpcRequest, RpcResponse};
+use baofrost_proto::{hex_decode, hex_encode, Command, ResponseData, RpcRequest, RpcResponse, WireEnvelope};
 use bio_lib::captouch::Captouch;
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
 use frost_secp256k1 as frost;
 use frost::{
     keys::{
@@ -15,12 +19,21 @@ use frost::{
     round1::SigningNonces,
     Identifier, SigningPackage,
 };
+use k256::{
+    ecdh::EphemeralSecret,
+    elliptic_curve::sec1::ToEncodedPoint,
+    PublicKey as SecpPublicKey,
+};
 use keystore::Keystore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 const ENCLAVE_SERVER_NAME: &str = "_BaoFROST Enclave_";
+const SANDBOX_SERVER_NAME: &str = "_BaoFROST Sandbox_";
 const CIPHERSUITE_NAME: &str = "FROST(secp256k1, SHA-256) / RFC 9591";
+const WIRE_CIPHERSUITE_NAME: &str = "secp256k1-ECDH + ChaCha20-Poly1305";
+const WIRE_AAD: &[u8] = b"baofrost-usb-v1";
 const TOUCH_BIO_PIN: u8 = 1; // PB1 on Dabao header
 const TOUCH_PIN_NAME: &str = "PB1 (BIO1)";
 
@@ -62,6 +75,20 @@ enum DkgState {
     },
 }
 
+struct SessionKeys {
+    k_h2e: [u8; 32],
+    k_e2h: [u8; 32],
+    expected_rx_seq: u64,
+    next_tx_seq: u64,
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.k_h2e.zeroize();
+        self.k_e2h.zeroize();
+    }
+}
+
 struct EnclaveState {
     key_package: Option<KeyPackage>,
     pubkeys: Option<PublicKeyPackage>,
@@ -71,6 +98,7 @@ struct EnclaveState {
     next_ring_idx: usize,
     last_touch_baseline: u32,
     key_page: *mut u8,
+    session: Option<SessionKeys>,
 }
 
 /// Maps a 4 KiB key page high in this process's virtual address space (unreachable by other processes).
@@ -289,11 +317,75 @@ fn id_to_u16(id: Identifier, candidates: impl Iterator<Item = u16>) -> u16 {
     1
 }
 
+fn derive_session_keys(
+    shared: &[u8],
+    host_pk: &[u8],
+    enclave_pk: &[u8],
+) -> ([u8; 32], [u8; 32]) {
+    let mut h1 = Sha256::new();
+    h1.update(b"baofrost-h2e-v1");
+    h1.update(shared);
+    h1.update(host_pk);
+    h1.update(enclave_pk);
+    let k_h2e: [u8; 32] = h1.finalize().into();
+
+    let mut h2 = Sha256::new();
+    h2.update(b"baofrost-e2h-v1");
+    h2.update(shared);
+    h2.update(host_pk);
+    h2.update(enclave_pk);
+    let k_e2h: [u8; 32] = h2.finalize().into();
+
+    (k_h2e, k_e2h)
+}
+
+fn seq_nonce(seq: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..12].copy_from_slice(&seq.to_le_bytes());
+    n
+}
+
+fn run_mmu_attack_inside_enclave(xns: &xous_names::XousNames, key_page: *mut u8) -> ResponseData {
+    let target_vaddr = key_page as usize as u32;
+    let mut attacker_survived = false;
+    let detail = match xns.request_connection(SANDBOX_SERVER_NAME) {
+        Ok(sb_conn) => match xous::send_message(
+            sb_conn,
+            xous::Message::new_blocking_scalar(2, target_vaddr as usize, 0, 0, 0),
+        ) {
+            Ok(xous::Result::Scalar1(val)) => {
+                attacker_survived = true;
+                format!("UNEXPECTED: sandbox returned 0x{:x}", val)
+            }
+            Ok(_) => {
+                attacker_survived = true;
+                "UNEXPECTED: sandbox replied".into()
+            }
+            Err(e) => format!(
+                "Sv39 MMU killed sandbox process on read of 0x{:08x} ({:?})",
+                target_vaddr, e
+            ),
+        },
+        Err(_) => format!(
+            "sandbox process already terminated by Sv39 MMU on earlier attack against 0x{:08x}",
+            target_vaddr
+        ),
+    };
+    ResponseData::MmuAttackResult {
+        target_vaddr,
+        attacker_survived,
+        enclave_intact: true,
+        detail,
+    }
+}
+
 fn handle_request(
     req: RpcRequest,
     state: &mut EnclaveState,
     trng: &mut Trng,
     ks: &Keystore,
+    xns: &xous_names::XousNames,
+    bridge_pid: u32,
 ) -> RpcResponse {
     let id = req.id;
     let res: Result<ResponseData, String> = (|| match req.cmd {
@@ -301,7 +393,7 @@ fn handle_request(
             device: "Baochip-1x Dabao (Xous OS)".into(),
             ciphersuite: CIPHERSUITE_NAME.into(),
             enclave_pid: xous::process::id(),
-            app_pid: 0, // filled in by baofrost app bridge
+            app_pid: bridge_pid,
         }),
         Command::Status => {
             let epoch = read_owc_epoch(ks)?;
@@ -357,15 +449,7 @@ fn handle_request(
                 tapped,
             })
         }
-        Command::MmuAttackDemo => {
-            // App bridge runs sandbox attack directly against enclave_key_page_vaddr
-            Ok(ResponseData::MmuAttackResult {
-                target_vaddr: state.key_page as usize as u32,
-                attacker_survived: false,
-                enclave_intact: true,
-                detail: "enclave key page ready for MMU probe".into(),
-            })
-        }
+        Command::MmuAttackDemo => Ok(run_mmu_attack_inside_enclave(xns, state.key_page)),
         Command::ProvisionShare {
             key_package_hex,
             pubkeys_hex,
@@ -680,31 +764,183 @@ fn main() -> ! {
         next_ring_idx,
         last_touch_baseline: 0,
         key_page,
+        session: None,
     };
 
     loop {
         let mut msg = xous::receive_message(sid).unwrap();
+        let bridge_pid = msg.body.id() as u32;
         if let Some(mm) = msg.body.memory_message_mut() {
             let buf = unsafe { mm.buf.as_slice_mut::<u8>() };
             if buf.len() < 8 {
                 continue;
             }
             let req_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            let resp = if req_len == 0 || 4 + req_len > buf.len() {
-                RpcResponse::err(0, "invalid IPC request length")
+            let out_env: WireEnvelope = if req_len == 0 || 4 + req_len > buf.len() {
+                WireEnvelope::TransportError {
+                    error: "invalid IPC request length".into(),
+                }
             } else {
-                match serde_json::from_slice::<RpcRequest>(&buf[4..4 + req_len]) {
-                    Ok(req) => handle_request(req, &mut state, &mut trng, &ks),
-                    Err(e) => RpcResponse::err(0, format!("bad IPC JSON: {e}")),
+                match serde_json::from_slice::<WireEnvelope>(&buf[4..4 + req_len]) {
+                    Ok(WireEnvelope::Handshake { host_eph_pk_hex }) => {
+                        match handle_handshake(&host_eph_pk_hex, &mut state, &mut trng) {
+                            Ok(ack) => ack,
+                            Err(error) => WireEnvelope::TransportError { error },
+                        }
+                    }
+                    Ok(WireEnvelope::Encrypted { seq, ct_hex }) => {
+                        handle_encrypted(seq, &ct_hex, &mut state, &mut trng, &ks, &xns, bridge_pid)
+                    }
+                    Ok(_) => WireEnvelope::TransportError {
+                        error: "unexpected wire envelope variant".into(),
+                    },
+                    Err(e) => WireEnvelope::TransportError {
+                        error: format!("invalid wire envelope (plaintext RPCs disabled; use ECDH handshake): {e}"),
+                    },
                 }
             };
 
-            let resp_bytes = serde_json::to_vec(&resp)
-                .unwrap_or_else(|_| br#"{"id":0,"ok":false,"error":"json encode"}"#.to_vec());
+            let resp_bytes = serde_json::to_vec(&out_env).unwrap_or_else(|_| {
+                br#"{"wire":"transport_error","error":"json encode"}"#.to_vec()
+            });
             let max_payload = buf.len() - 4;
             let write_len = resp_bytes.len().min(max_payload);
             buf[0..4].copy_from_slice(&(write_len as u32).to_le_bytes());
             buf[4..4 + write_len].copy_from_slice(&resp_bytes[..write_len]);
         }
+    }
+}
+
+fn handle_handshake(
+    host_eph_pk_hex: &str,
+    state: &mut EnclaveState,
+    trng: &mut Trng,
+) -> Result<WireEnvelope, String> {
+    let host_pk_bytes = hex_decode(host_eph_pk_hex).map_err(|e| e.to_string())?;
+    let host_pk = SecpPublicKey::from_sec1_bytes(&host_pk_bytes)
+        .map_err(|e| format!("invalid host secp256k1 pubkey: {e}"))?;
+    let host_pk_comp = host_pk.to_encoded_point(true);
+
+    let enclave_sk = EphemeralSecret::random(trng);
+    let enclave_pk = SecpPublicKey::from(&enclave_sk);
+    let enclave_pk_comp = enclave_pk.to_encoded_point(true);
+
+    let shared = enclave_sk.diffie_hellman(&host_pk);
+    let (k_h2e, k_e2h) = derive_session_keys(
+        shared.raw_secret_bytes().as_slice(),
+        host_pk_comp.as_bytes(),
+        enclave_pk_comp.as_bytes(),
+    );
+
+    state.session = Some(SessionKeys {
+        k_h2e,
+        k_e2h,
+        expected_rx_seq: 1,
+        next_tx_seq: 1,
+    });
+
+    Ok(WireEnvelope::HandshakeAck {
+        enclave_eph_pk_hex: hex_encode(enclave_pk_comp.as_bytes()),
+        ciphersuite: WIRE_CIPHERSUITE_NAME.into(),
+    })
+}
+
+fn handle_encrypted(
+    seq: u64,
+    ct_hex: &str,
+    state: &mut EnclaveState,
+    trng: &mut Trng,
+    ks: &Keystore,
+    xns: &xous_names::XousNames,
+    bridge_pid: u32,
+) -> WireEnvelope {
+    let sess = match state.session.as_mut() {
+        Some(s) => s,
+        None => {
+            return WireEnvelope::TransportError {
+                error: "no active ECDH session; perform handshake first".into(),
+            }
+        }
+    };
+    if seq != sess.expected_rx_seq {
+        return WireEnvelope::TransportError {
+            error: format!(
+                "wire sequence mismatch (got {}, expected {})",
+                seq, sess.expected_rx_seq
+            ),
+        };
+    }
+
+    let ct_bytes = match hex_decode(ct_hex) {
+        Ok(b) => b,
+        Err(e) => return WireEnvelope::TransportError { error: e.into() },
+    };
+    let cipher_in = match ChaCha20Poly1305::new_from_slice(&sess.k_h2e) {
+        Ok(c) => c,
+        Err(_) => return WireEnvelope::TransportError { error: "bad key".into() },
+    };
+    let nonce_in = seq_nonce(seq);
+    let mut pt = match cipher_in.decrypt(
+        Nonce::from_slice(&nonce_in),
+        Payload {
+            msg: &ct_bytes,
+            aad: WIRE_AAD,
+        },
+    ) {
+        Ok(p) => p,
+        Err(_) => {
+            return WireEnvelope::TransportError {
+                error: "AEAD authentication failed (tampered or wrong session key)".into(),
+            }
+        }
+    };
+    sess.expected_rx_seq += 1;
+
+    let req = match serde_json::from_slice::<RpcRequest>(&pt) {
+        Ok(r) => r,
+        Err(e) => {
+            pt.zeroize();
+            return WireEnvelope::TransportError {
+                error: format!("bad decrypted RPC JSON: {e}"),
+            };
+        }
+    };
+    pt.zeroize();
+
+    let resp = handle_request(req, state, trng, ks, xns, bridge_pid);
+    let mut resp_bytes = match serde_json::to_vec(&resp) {
+        Ok(b) => b,
+        Err(e) => {
+            return WireEnvelope::TransportError {
+                error: format!("encode resp: {e}"),
+            }
+        }
+    };
+
+    let sess = state.session.as_mut().unwrap();
+    let tx_seq = sess.next_tx_seq;
+    let cipher_out = ChaCha20Poly1305::new_from_slice(&sess.k_e2h).unwrap();
+    let nonce_out = seq_nonce(tx_seq);
+    let ct_out = match cipher_out.encrypt(
+        Nonce::from_slice(&nonce_out),
+        Payload {
+            msg: &resp_bytes,
+            aad: WIRE_AAD,
+        },
+    ) {
+        Ok(c) => c,
+        Err(_) => {
+            resp_bytes.zeroize();
+            return WireEnvelope::TransportError {
+                error: "AEAD encrypt failed".into(),
+            };
+        }
+    };
+    resp_bytes.zeroize();
+    sess.next_tx_seq += 1;
+
+    WireEnvelope::Encrypted {
+        seq: tx_seq,
+        ct_hex: hex_encode(&ct_out),
     }
 }

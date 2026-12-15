@@ -7,6 +7,31 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+/// Encrypted USB wire envelope terminating directly inside `baofrost-enclave`.
+/// The untrusted `baofrost` USB bridge forwards these frames blindly without decrypting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "wire", rename_all = "snake_case")]
+pub enum WireEnvelope {
+    /// Step 1: Host initiates ephemeral secp256k1 ECDH session
+    Handshake {
+        host_eph_pk_hex: String,
+    },
+    /// Step 2: Enclave replies with its TRNG-generated ephemeral secp256k1 pubkey
+    HandshakeAck {
+        enclave_eph_pk_hex: String,
+        ciphersuite: String,
+    },
+    /// Encrypted + authenticated RPC payload (ChaCha20-Poly1305 with monotonic seq)
+    Encrypted {
+        seq: u64,
+        ct_hex: String,
+    },
+    /// Plaintext transport error (e.g. bad handshake or AEAD auth failure)
+    TransportError {
+        error: String,
+    },
+}
+
 /// Wire request sent over USB CDC serial (one JSON line per request).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {

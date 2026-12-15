@@ -109,7 +109,34 @@ class DabaoSerialClient:
             time.sleep(0.15)
             self._ser.reset_input_buffer()
             self._port = target
+
+            # Establish ephemeral secp256k1-ECDH + ChaCha20-Poly1305 tunnel directly with baofrost-enclave
+            init = run_host_cmd("session-init")
+            self._ser.write((init["handshake_json"] + "\n").encode("utf-8"))
+            self._ser.flush()
+            ack = self._read_wire_line(timeout_s=5.0)
+            if ack.get("wire") != "handshake_ack":
+                raise RuntimeError(f"ECDH handshake failed: {ack}")
+            run_host_cmd("session-finish", ack["enclave_eph_pk_hex"])
             return target
+
+    def _read_wire_line(self, timeout_s: float = 20.0) -> Dict[str, Any]:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            raw = self._ser.readline()
+            if not raw:
+                continue
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text or not text.startswith("{"):
+                continue
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if "event" in obj and "wire" not in obj and "id" not in obj:
+                continue
+            return obj
+        raise TimeoutError("Timed out waiting for Dabao wire response")
 
     def rpc(self, cmd: str, timeout_s: float = 20.0, **params: Any) -> Dict[str, Any]:
         with self._lock:
@@ -118,28 +145,16 @@ class DabaoSerialClient:
             req_id = self._next_id
             self._next_id += 1
             payload = {"id": req_id, "cmd": cmd, **params}
-            line = json.dumps(payload, separators=(",", ":")) + "\n"
+            plain_line = json.dumps(payload, separators=(",", ":"))
+            sealed = run_host_cmd("seal", plain_line)
+
             self._ser.reset_input_buffer()
-            self._ser.write(line.encode("utf-8"))
+            self._ser.write((sealed["envelope_json"] + "\n").encode("utf-8"))
             self._ser.flush()
 
-            deadline = time.time() + timeout_s
-            while time.time() < deadline:
-                raw = self._ser.readline()
-                if not raw:
-                    continue
-                text = raw.decode("utf-8", errors="replace").strip()
-                if not text or not text.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if "event" in obj and "id" not in obj:
-                    continue
-                if obj.get("id") == req_id or obj.get("id") == 0:
-                    return obj
-            raise TimeoutError(f"Timed out waiting for Dabao response to '{cmd}'")
+            env_obj = self._read_wire_line(timeout_s=timeout_s)
+            opened = run_host_cmd("open", json.dumps(env_obj, separators=(",", ":")))
+            return opened["payload"]
 
 
 CLIENT = DabaoSerialClient()

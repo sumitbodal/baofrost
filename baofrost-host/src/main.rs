@@ -3,7 +3,11 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use baofrost_proto::{hex_decode, hex_encode};
+use baofrost_proto::{hex_decode, hex_encode, WireEnvelope};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
 use frost_secp256k1 as frost;
 use frost::{
     keys::{
@@ -14,9 +18,15 @@ use frost::{
     round2::SignatureShare,
     Identifier, Signature, SigningPackage, VerifyingKey,
 };
+use k256::{
+    elliptic_curve::sec1::ToEncodedPoint,
+    PublicKey as SecpPublicKey, SecretKey as SecpSecretKey,
+};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+const WIRE_AAD: &[u8] = b"baofrost-usb-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct HostState {
@@ -38,6 +48,19 @@ struct HostState {
     sign_nonces_hex: BTreeMap<u16, String>,
     #[serde(default)]
     sign_commitments_hex: BTreeMap<u16, String>,
+    /// Ephemeral ECDH + ChaCha20-Poly1305 USB wire session
+    #[serde(default)]
+    wire_eph_sk_hex: Option<String>,
+    #[serde(default)]
+    wire_eph_pk_hex: Option<String>,
+    #[serde(default)]
+    wire_k_h2e_hex: Option<String>,
+    #[serde(default)]
+    wire_k_e2h_hex: Option<String>,
+    #[serde(default)]
+    wire_tx_seq: u64,
+    #[serde(default)]
+    wire_rx_seq: u64,
 }
 
 fn load_state(path: &PathBuf) -> Result<HostState, String> {
@@ -122,6 +145,10 @@ fn main() {
         "host-sign-r2" => handle_host_sign_r2(&state_path, rest),
         "aggregate" => handle_aggregate(&state_path, rest),
         "verify" => handle_verify(rest),
+        "session-init" => handle_session_init(&state_path),
+        "session-finish" => handle_session_finish(&state_path, rest),
+        "seal" => handle_seal(&state_path, rest),
+        "open" => handle_open(&state_path, rest),
         _ => Err(format!("unknown command: {cmd}")),
     };
 
@@ -532,6 +559,184 @@ fn handle_verify(rest: &[String]) -> Result<serde_json::Value, String> {
     }))
 }
 
+fn derive_session_keys(
+    shared: &[u8],
+    host_pk: &[u8],
+    enclave_pk: &[u8],
+) -> ([u8; 32], [u8; 32]) {
+    let mut h1 = Sha256::new();
+    h1.update(b"baofrost-h2e-v1");
+    h1.update(shared);
+    h1.update(host_pk);
+    h1.update(enclave_pk);
+    let k_h2e: [u8; 32] = h1.finalize().into();
+
+    let mut h2 = Sha256::new();
+    h2.update(b"baofrost-e2h-v1");
+    h2.update(shared);
+    h2.update(host_pk);
+    h2.update(enclave_pk);
+    let k_e2h: [u8; 32] = h2.finalize().into();
+
+    (k_h2e, k_e2h)
+}
+
+fn seq_nonce(seq: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..12].copy_from_slice(&seq.to_le_bytes());
+    n
+}
+
+fn handle_session_init(state_path: &PathBuf) -> Result<serde_json::Value, String> {
+    let mut state = load_state(state_path)?;
+    let sk = SecpSecretKey::random(&mut OsRng);
+    let pk = sk.public_key();
+    let pk_comp = pk.to_encoded_point(true);
+
+    let sk_hex = hex_encode(&sk.to_bytes());
+    let pk_hex = hex_encode(pk_comp.as_bytes());
+    state.wire_eph_sk_hex = Some(sk_hex);
+    state.wire_eph_pk_hex = Some(pk_hex.clone());
+    state.wire_k_h2e_hex = None;
+    state.wire_k_e2h_hex = None;
+    state.wire_tx_seq = 0;
+    state.wire_rx_seq = 0;
+    save_state(state_path, &state)?;
+
+    let env = WireEnvelope::Handshake {
+        host_eph_pk_hex: pk_hex.clone(),
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "host_eph_pk_hex": pk_hex,
+        "handshake_json": serde_json::to_string(&env).unwrap(),
+    }))
+}
+
+fn handle_session_finish(state_path: &PathBuf, rest: &[String]) -> Result<serde_json::Value, String> {
+    let enclave_pk_hex = rest.first().ok_or("missing enclave_eph_pk_hex")?;
+    let mut state = load_state(state_path)?;
+    let sk_hex = state
+        .wire_eph_sk_hex
+        .take()
+        .ok_or("no pending session-init state")?;
+    let host_pk_hex = state
+        .wire_eph_pk_hex
+        .as_ref()
+        .ok_or("missing host_eph_pk_hex")?;
+
+    let sk_bytes = hex_decode(&sk_hex).map_err(|e| e.to_string())?;
+    let sk = SecpSecretKey::from_slice(&sk_bytes).map_err(|e| format!("bad host sk: {e}"))?;
+    let host_pk_bytes = hex_decode(host_pk_hex).map_err(|e| e.to_string())?;
+
+    let enc_pk_bytes = hex_decode(enclave_pk_hex).map_err(|e| e.to_string())?;
+    let enc_pk =
+        SecpPublicKey::from_sec1_bytes(&enc_pk_bytes).map_err(|e| format!("bad enclave pk: {e}"))?;
+    let enc_pk_comp = enc_pk.to_encoded_point(true);
+
+    let shared = k256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), enc_pk.as_affine());
+    let (k_h2e, k_e2h) = derive_session_keys(
+        shared.raw_secret_bytes().as_slice(),
+        &host_pk_bytes,
+        enc_pk_comp.as_bytes(),
+    );
+
+    state.wire_k_h2e_hex = Some(hex_encode(&k_h2e));
+    state.wire_k_e2h_hex = Some(hex_encode(&k_e2h));
+    state.wire_tx_seq = 1;
+    state.wire_rx_seq = 1;
+    save_state(state_path, &state)?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "ciphersuite": "secp256k1-ECDH + ChaCha20-Poly1305",
+    }))
+}
+
+fn handle_seal(state_path: &PathBuf, rest: &[String]) -> Result<serde_json::Value, String> {
+    let plaintext = rest.first().ok_or("missing plaintext json")?;
+    let mut state = load_state(state_path)?;
+    let k_hex = state
+        .wire_k_h2e_hex
+        .as_ref()
+        .ok_or("wire session not established")?;
+    let k_bytes = hex_decode(k_hex).map_err(|e| e.to_string())?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&k_bytes).map_err(|_| "bad key")?;
+
+    let seq = state.wire_tx_seq;
+    let nonce = seq_nonce(seq);
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: WIRE_AAD,
+            },
+        )
+        .map_err(|_| "encrypt failed")?;
+
+    state.wire_tx_seq += 1;
+    save_state(state_path, &state)?;
+
+    let env = WireEnvelope::Encrypted {
+        seq,
+        ct_hex: hex_encode(&ct),
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "seq": seq,
+        "envelope_json": serde_json::to_string(&env).unwrap(),
+    }))
+}
+
+fn handle_open(state_path: &PathBuf, rest: &[String]) -> Result<serde_json::Value, String> {
+    let env_json = rest.first().ok_or("missing envelope json")?;
+    let env: WireEnvelope =
+        serde_json::from_str(env_json).map_err(|e| format!("bad wire envelope: {e}"))?;
+
+    match env {
+        WireEnvelope::Encrypted { seq, ct_hex } => {
+            let mut state = load_state(state_path)?;
+            if seq != state.wire_rx_seq {
+                return Err(format!(
+                    "wire rx sequence mismatch (got {seq}, expected {})",
+                    state.wire_rx_seq
+                ));
+            }
+            let k_hex = state
+                .wire_k_e2h_hex
+                .as_ref()
+                .ok_or("wire session not established")?;
+            let k_bytes = hex_decode(k_hex).map_err(|e| e.to_string())?;
+            let cipher = ChaCha20Poly1305::new_from_slice(&k_bytes).map_err(|_| "bad key")?;
+            let ct = hex_decode(&ct_hex).map_err(|e| e.to_string())?;
+            let nonce = seq_nonce(seq);
+            let pt = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &ct,
+                        aad: WIRE_AAD,
+                    },
+                )
+                .map_err(|_| "AEAD tag verification failed")?;
+
+            state.wire_rx_seq += 1;
+            save_state(state_path, &state)?;
+
+            let payload: serde_json::Value =
+                serde_json::from_slice(&pt).map_err(|e| format!("bad decrypted json: {e}"))?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "seq": seq,
+                "payload": payload,
+            }))
+        }
+        WireEnvelope::TransportError { error } => Err(format!("enclave transport error: {error}")),
+        _ => Err("unexpected wire envelope type".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +853,40 @@ mod tests {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: baofrost_proto::RpcRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.id, 42);
+    }
+
+    #[test]
+    fn ecdh_chacha20poly1305_tunnel_roundtrip() {
+        let h_sk = SecpSecretKey::random(&mut OsRng);
+        let h_pk = h_sk.public_key().to_encoded_point(true);
+        let e_sk = SecpSecretKey::random(&mut OsRng);
+        let e_pk = e_sk.public_key().to_encoded_point(true);
+
+        let sh_h = k256::ecdh::diffie_hellman(
+            h_sk.to_nonzero_scalar(),
+            SecpPublicKey::from_sec1_bytes(e_pk.as_bytes()).unwrap().as_affine(),
+        );
+        let sh_e = k256::ecdh::diffie_hellman(
+            e_sk.to_nonzero_scalar(),
+            SecpPublicKey::from_sec1_bytes(h_pk.as_bytes()).unwrap().as_affine(),
+        );
+        let (h2e_1, e2h_1) = derive_session_keys(sh_h.raw_secret_bytes(), h_pk.as_bytes(), e_pk.as_bytes());
+        let (h2e_2, e2h_2) = derive_session_keys(sh_e.raw_secret_bytes(), h_pk.as_bytes(), e_pk.as_bytes());
+        assert_eq!(h2e_1, h2e_2);
+        assert_eq!(e2h_1, e2h_2);
+
+        let c_tx = ChaCha20Poly1305::new_from_slice(&h2e_1).unwrap();
+        let c_rx = ChaCha20Poly1305::new_from_slice(&h2e_2).unwrap();
+        let n = seq_nonce(1);
+        let mut ct = c_tx
+            .encrypt(Nonce::from_slice(&n), Payload { msg: b"secret-share", aad: WIRE_AAD })
+            .unwrap();
+        assert_eq!(
+            c_rx.decrypt(Nonce::from_slice(&n), Payload { msg: &ct, aad: WIRE_AAD }).unwrap(),
+            b"secret-share"
+        );
+        // Tampered ciphertext must fail AEAD verification
+        ct[0] ^= 0xff;
+        assert!(c_rx.decrypt(Nonce::from_slice(&n), Payload { msg: &ct, aad: WIRE_AAD }).is_err());
     }
 }
